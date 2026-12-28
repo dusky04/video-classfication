@@ -1,8 +1,9 @@
 from pathlib import Path
 
 import torch
-from torchvision import transforms
+from torchvision.transforms import v2 as transforms
 
+from augment import FastColorJitter
 from config import Config
 from dataset import get_dataloaders
 from models.resnet_lstm import build_resnet_lstm_model
@@ -31,7 +32,7 @@ if __name__ == "__main__":
             transforms.RandomApply(
                 [transforms.RandomAffine(0, translate=(0.1, 0.1))], p=0.3
             ),
-            transforms.RandomApply([transforms.ColorJitter(0.2, 0.2, 0.2, 0.1)], p=0.8),
+            transforms.RandomApply([FastColorJitter(0.2, 0.2, 0.2, 0.1)], p=0.8),
             transforms.RandomGrayscale(p=0.2),
             transforms.RandomApply(
                 [transforms.GaussianBlur(kernel_size=(5, 5))], p=0.5
@@ -49,9 +50,8 @@ if __name__ == "__main__":
         ]
     )
 
-    train_dataloader, test_dataloader = get_dataloaders(
-        config, train_transform=train_transform, test_transform=test_transform
-    )
+    # the loaders return raw uint8 clips, the transforms run on the device in train_model
+    train_dataloader, test_dataloader = get_dataloaders(config)
 
     model = build_resnet_lstm_model(config).to(device)
 
@@ -62,4 +62,9 @@ if __name__ == "__main__":
         train_dataloader=train_dataloader,
         test_dataloader=test_dataloader,
         device=device,
+        train_transform=train_transform,
+        test_transform=test_transform,
     )
+
+    # stop the workers now, leaving them to interpreter exit takes about a minute
+    del train_dataloader, test_dataloader

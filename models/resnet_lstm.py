@@ -68,4 +68,6 @@ def build_resnet_lstm_model(config: Config) -> ResnetLSTModel:
     for param in resnet.layer4.parameters():
         param.requires_grad = True
 
-    return ResnetLSTModel(config, feature_extractor_model=resnet)
+    model = ResnetLSTModel(config, feature_extractor_model=resnet)
+    # convolutions run faster in this memory layout on the GPU
+    return model.to(memory_format=torch.channels_last)
