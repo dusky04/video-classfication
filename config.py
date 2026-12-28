@@ -29,4 +29,5 @@ class Config:
     LSTM_DROPOUT = 0.5
     # mixed precision training, only takes effect on CUDA
     # uses bfloat16 where the GPU supports it, float16 otherwise
-    USE_AMP = True
+    # off by default: faster, but validation accuracy was slightly lower on average
+    USE_AMP = False

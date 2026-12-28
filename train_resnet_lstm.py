@@ -1,8 +1,9 @@
 from pathlib import Path
 
 import torch
-from torchvision.transforms import v2 as transforms  # v2 has a much faster ColorJitter
+from torchvision.transforms import v2 as transforms
 
+from augment import FastColorJitter
 from config import Config
 from dataset import get_dataloaders
 from models.resnet_lstm import build_resnet_lstm_model
@@ -31,7 +32,7 @@ if __name__ == "__main__":
             transforms.RandomApply(
                 [transforms.RandomAffine(0, translate=(0.1, 0.1))], p=0.3
             ),
-            transforms.RandomApply([transforms.ColorJitter(0.2, 0.2, 0.2, 0.1)], p=0.8),
+            transforms.RandomApply([FastColorJitter(0.2, 0.2, 0.2, 0.1)], p=0.8),
             transforms.RandomGrayscale(p=0.2),
             transforms.RandomApply(
                 [transforms.GaussianBlur(kernel_size=(5, 5))], p=0.5
