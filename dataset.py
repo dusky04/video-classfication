@@ -1,5 +1,5 @@
 from pathlib import Path
-from typing import Tuple
+from typing import Optional, Tuple
 
 import torch
 from decord import VideoReader
@@ -14,7 +14,7 @@ class CricShot(Dataset):
     def __init__(
         self,
         dir: Path,
-        transform: transforms.Compose,
+        transform: Optional[transforms.Compose],
         config: Config,
     ) -> None:
         self.dataset_dir = dir
@@ -51,9 +51,11 @@ class CricShot(Dataset):
 
 def get_dataloaders(
     config: Config,
-    train_transform: transforms.Compose,
-    test_transform: transforms.Compose,
+    train_transform: Optional[transforms.Compose] = None,
+    test_transform: Optional[transforms.Compose] = None,
 ) -> Tuple[DataLoader[CricShot], DataLoader[CricShot]]:
+    # Transforms given here run on the CPU, inside the workers. Leave them as None to
+    # get raw uint8 clips, and pass the transforms to `train_model` to run them on the GPU.
     train_dir = Path(config.DATASET_NAME) / "train"
     test_dir = Path(config.DATASET_NAME) / "test"
 

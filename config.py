@@ -23,3 +23,5 @@ class Config:
     WEIGHT_DECAY = 5e-4
     PREFETCH_FACTOR = 10
     LSTM_DROPOUT = 0.5
+    # mixed precision training, only takes effect on CUDA
+    USE_AMP = False

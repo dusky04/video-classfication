@@ -49,9 +49,8 @@ if __name__ == "__main__":
         ]
     )
 
-    train_dataloader, test_dataloader = get_dataloaders(
-        config, train_transform=train_transform, test_transform=test_transform
-    )
+    # the loaders return raw uint8 clips, the transforms run on the device in train_model
+    train_dataloader, test_dataloader = get_dataloaders(config)
 
     model = build_resnet_lstm_model(config).to(device)
 
@@ -62,4 +61,6 @@ if __name__ == "__main__":
         train_dataloader=train_dataloader,
         test_dataloader=test_dataloader,
         device=device,
+        train_transform=train_transform,
+        test_transform=test_transform,
     )

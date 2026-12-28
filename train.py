@@ -1,15 +1,31 @@
 from pathlib import Path
+from typing import Callable, Optional
 
 import torch
 from torch import nn
-
-# from torch.amp.grad_scaler import GradScaler
+from torch.amp.grad_scaler import GradScaler
 from torch.utils.data import DataLoader
 from torch.utils.tensorboard import SummaryWriter
 from tqdm import tqdm
 
 from config import Config
 from dataset import CricShot
+
+# how often (in batches) to read the metrics back from the GPU for the progress bar
+LOG_EVERY = 10
+
+
+def prepare_videos(
+    videos: torch.Tensor,
+    device: torch.device,
+    transform: Optional[Callable[[torch.Tensor], torch.Tensor]],
+) -> torch.Tensor:
+    # move first and transform after: uint8 is 4x smaller to transfer than float32
+    videos = videos.to(device, non_blocking=True)
+    if transform is None:
+        return videos
+    # apply per clip, so that every clip gets its own random augmentation
+    return torch.stack([transform(video) for video in videos])
 
 
 def train_model(
@@ -18,6 +34,8 @@ def train_model(
     train_dataloader: DataLoader,
     test_dataloader: DataLoader,
     device: torch.device,
+    train_transform: Optional[Callable[[torch.Tensor], torch.Tensor]] = None,
+    test_transform: Optional[Callable[[torch.Tensor], torch.Tensor]] = None,
 ):
     Path(config.MODEL_FOLDER).mkdir(parents=True, exist_ok=True)
 
@@ -26,12 +44,16 @@ def train_model(
 
     model = model.to(device)
 
+    use_amp = config.USE_AMP and device.type == "cuda"
+    # input sizes are fixed, so let cuDNN pick the fastest convolution algorithms
+    torch.backends.cudnn.benchmark = True
+
     loss_fn = nn.CrossEntropyLoss().to(device)
 
     optimizer = torch.optim.Adam(
         model.parameters(), lr=config.LR, weight_decay=config.WEIGHT_DECAY
     )
-    # scaler = GradScaler()
+    scaler = GradScaler(device.type, enabled=use_amp)
 
     # TODO: Add lr scheduler
     scheduler = torch.optim.lr_scheduler.CosineAnnealingWarmRestarts(optimizer, T_0=20)
@@ -39,63 +61,62 @@ def train_model(
     # training loop
     for epoch in range(config.NUM_EPOCHS):
         model.train()
-        running_loss = 0.0
-        correct = 0
+        # kept on the device, as calling .item() on every batch stalls the GPU
+        running_loss = torch.zeros((), device=device)
+        correct = torch.zeros((), device=device)
         total = 0
         batch_iterator: tqdm[DataLoader[CricShot]] = tqdm(
             train_dataloader, desc=f"Processing Epoch: {epoch + 1:02d}"
         )
         for batch_idx, (videos, labels) in enumerate(batch_iterator):
-            videos = videos.to(device)
-            labels = labels.to(device)
+            videos = prepare_videos(videos, device, train_transform)
+            labels = labels.to(device, non_blocking=True)
 
             optimizer.zero_grad()
 
-            # with torch.autocast(device_type="cuda"):
-            outputs = model(videos)
-            loss = loss_fn(outputs, labels)
+            with torch.autocast(device_type=device.type, enabled=use_amp):
+                outputs = model(videos)
+                loss = loss_fn(outputs, labels)
 
-            # scaler.scale(loss).backward()
-            loss.backward()
+            scaler.scale(loss).backward()
+            # gradients must be unscaled before clipping, otherwise the scaled
+            # gradients get clipped and the updates become vanishingly small
+            scaler.unscale_(optimizer)
             torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
-            # scaler.step(optimizer)
-            optimizer.step()
-            # scaler.update()
+            scaler.step(optimizer)
+            scaler.update()
 
-            running_loss += loss.item() * videos.size(0)
-            _, predicted = torch.max(outputs, 1)
-            correct += (predicted == labels).sum().item()
+            running_loss += loss.detach() * videos.size(0)
+            correct += (outputs.argmax(1) == labels).sum()
             total += labels.size(0)
 
-            batch_iterator.set_postfix(
-                {
-                    "loss": loss.item(),
-                    "acc": 100.0 * correct / total if total > 0 else 0,
-                }
-            )
+            if batch_idx % LOG_EVERY == 0:
+                batch_iterator.set_postfix(
+                    {"loss": loss.item(), "acc": 100.0 * correct.item() / total}
+                )
 
-        epoch_loss = running_loss / total if total > 0 else 0
-        epoch_acc = 100.0 * correct / total if total > 0 else 0
+        epoch_loss = running_loss.item() / total if total > 0 else 0
+        epoch_acc = 100.0 * correct.item() / total if total > 0 else 0
         writer.add_scalar("Loss/train", epoch_loss, epoch)
         writer.add_scalar("Accuracy/train", epoch_acc, epoch)
 
         # Validation
         model.eval()
-        val_loss = 0.0
-        val_correct = 0
+        val_loss = torch.zeros((), device=device)
+        val_correct = torch.zeros((), device=device)
         val_total = 0
         with torch.inference_mode():
             for videos, labels in test_dataloader:
-                videos = videos.to(device)
-                labels = labels.to(device)
-                outputs = model(videos)
-                loss = loss_fn(outputs, labels)
-                val_loss += loss.item() * videos.size(0)
-                _, predicted = torch.max(outputs, 1)
-                val_correct += (predicted == labels).sum().item()
+                videos = prepare_videos(videos, device, test_transform)
+                labels = labels.to(device, non_blocking=True)
+                with torch.autocast(device_type=device.type, enabled=use_amp):
+                    outputs = model(videos)
+                    loss = loss_fn(outputs, labels)
+                val_loss += loss * videos.size(0)
+                val_correct += (outputs.argmax(1) == labels).sum()
                 val_total += labels.size(0)
-        val_epoch_loss = val_loss / val_total if val_total > 0 else 0
-        val_epoch_acc = 100.0 * val_correct / val_total if val_total > 0 else 0
+        val_epoch_loss = val_loss.item() / val_total if val_total > 0 else 0
+        val_epoch_acc = 100.0 * val_correct.item() / val_total if val_total > 0 else 0
         writer.add_scalar("Loss/val", val_epoch_loss, epoch)
         writer.add_scalar("Accuracy/val", val_epoch_acc, epoch)
         scheduler.step()
