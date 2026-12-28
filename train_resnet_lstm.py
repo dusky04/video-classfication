@@ -1,7 +1,7 @@
 from pathlib import Path
 
 import torch
-from torchvision import transforms
+from torchvision.transforms import v2 as transforms  # v2 has a much faster ColorJitter
 
 from config import Config
 from dataset import get_dataloaders
@@ -64,3 +64,6 @@ if __name__ == "__main__":
         train_transform=train_transform,
         test_transform=test_transform,
     )
+
+    # stop the workers now, leaving them to interpreter exit takes about a minute
+    del train_dataloader, test_dataloader

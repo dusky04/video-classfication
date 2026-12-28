@@ -9,7 +9,7 @@ from torch.utils.tensorboard import SummaryWriter
 from tqdm import tqdm
 
 from config import Config
-from dataset import CricShot
+from dataset import CricShot, cache_on_device
 
 # how often (in batches) to read the metrics back from the GPU for the progress bar
 LOG_EVERY = 10
@@ -45,6 +45,8 @@ def train_model(
     model = model.to(device)
 
     use_amp = config.USE_AMP and device.type == "cuda"
+    use_bf16 = use_amp and torch.cuda.is_bf16_supported(including_emulation=False)
+    amp_dtype = torch.bfloat16 if use_bf16 else torch.float16
     # input sizes are fixed, so let cuDNN pick the fastest convolution algorithms
     torch.backends.cudnn.benchmark = True
 
@@ -53,10 +55,15 @@ def train_model(
     optimizer = torch.optim.Adam(
         model.parameters(), lr=config.LR, weight_decay=config.WEIGHT_DECAY
     )
-    scaler = GradScaler(device.type, enabled=use_amp)
+    # only float16 needs loss scaling, bfloat16 has the same range as float32
+    scaler = GradScaler(device.type, enabled=use_amp and not use_bf16)
 
     # TODO: Add lr scheduler
     scheduler = torch.optim.lr_scheduler.CosineAnnealingWarmRestarts(optimizer, T_0=20)
+
+    if config.CACHE_CLIPS:
+        train_dataloader = cache_on_device(train_dataloader, device, shuffle=True)
+        test_dataloader = cache_on_device(test_dataloader, device, shuffle=False)
 
     # training loop
     for epoch in range(config.NUM_EPOCHS):
@@ -74,7 +81,7 @@ def train_model(
 
             optimizer.zero_grad()
 
-            with torch.autocast(device_type=device.type, enabled=use_amp):
+            with torch.autocast(device.type, dtype=amp_dtype, enabled=use_amp):
                 outputs = model(videos)
                 loss = loss_fn(outputs, labels)
 
@@ -109,7 +116,7 @@ def train_model(
             for videos, labels in test_dataloader:
                 videos = prepare_videos(videos, device, test_transform)
                 labels = labels.to(device, non_blocking=True)
-                with torch.autocast(device_type=device.type, enabled=use_amp):
+                with torch.autocast(device.type, dtype=amp_dtype, enabled=use_amp):
                     outputs = model(videos)
                     loss = loss_fn(outputs, labels)
                 val_loss += loss * videos.size(0)

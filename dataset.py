@@ -1,5 +1,5 @@
 from pathlib import Path
-from typing import Optional, Tuple
+from typing import Iterator, Optional, Tuple, Union
 
 import torch
 from decord import VideoReader
@@ -28,7 +28,8 @@ class CricShot(Dataset):
         return len(self.video_paths)
 
     def load_video_frames(self, idx: int) -> torch.Tensor:
-        vr = VideoReader(str(self.video_paths[idx]))
+        # one thread per reader, the DataLoader workers already use all the cores
+        vr = VideoReader(str(self.video_paths[idx]), num_threads=1)
         indices = torch.linspace(
             0, len(vr) - 1, self.config.NUM_FRAMES, dtype=torch.float32
         ).tolist()
@@ -81,3 +82,58 @@ def get_dataloaders(
         num_workers=config.NUM_WORKERS,
     )
     return train_dataloader, test_dataloader
+
+
+class DeviceClips:
+    """Batches of clips that already live on the GPU, used in place of a DataLoader."""
+
+    def __init__(
+        self, videos: torch.Tensor, labels: torch.Tensor, batch_size: int, shuffle: bool
+    ) -> None:
+        self.videos = videos
+        self.labels = labels
+        self.batch_size = batch_size
+        self.shuffle = shuffle
+
+    def __len__(self) -> int:
+        return -(-len(self.labels) // self.batch_size)
+
+    def __iter__(self) -> Iterator[Tuple[torch.Tensor, torch.Tensor]]:
+        n, device = len(self.labels), self.labels.device
+        if self.shuffle:
+            order = torch.randperm(n, device=device)
+        else:
+            order = torch.arange(n, device=device)
+        for idx in order.split(self.batch_size):
+            yield self.videos[idx], self.labels[idx]
+
+
+def cache_on_device(
+    dataloader: DataLoader[CricShot], device: torch.device, shuffle: bool
+) -> Union[DataLoader[CricShot], DeviceClips]:
+    """Decodes the whole dataset onto the GPU, or returns the dataloader if it won't fit."""
+    dataset = dataloader.dataset
+    # clips transformed by the workers are randomly augmented, so they can't be reused
+    if device.type != "cuda" or dataset.transform is not None or len(dataset) == 0:
+        return dataloader
+
+    shape = (len(dataset), *dataset[0][0].shape)
+    num_bytes = torch.Size(shape).numel()  # uint8, so one byte per value
+    # leave at least half of the free memory for training
+    if num_bytes > torch.cuda.mem_get_info(device)[0] // 2:
+        return dataloader
+
+    videos = torch.empty(shape, dtype=torch.uint8, device=device)
+    labels = torch.empty(len(dataset), dtype=torch.long, device=device)
+    start = 0
+    for batch, batch_labels in DataLoader(
+        dataset,
+        batch_size=dataloader.batch_size,
+        num_workers=dataloader.num_workers,
+        pin_memory=True,
+    ):
+        end = start + len(batch_labels)
+        videos[start:end] = batch.to(device, non_blocking=True)
+        labels[start:end] = batch_labels.to(device, non_blocking=True)
+        start = end
+    return DeviceClips(videos, labels, dataloader.batch_size, shuffle)
